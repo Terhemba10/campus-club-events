@@ -53,12 +53,19 @@
   function updateStatusPill() {
     const status = window.AppDB.getStatus();
     els.statusPill.className = `status-pill ${status.mode}`;
-    if (status.mode === "supabase") {
-      els.statusPill.textContent = "Live Supabase";
-    } else if (status.mode === "offline") {
-      els.statusPill.textContent = "Supabase Unreachable";
-    } else {
-      els.statusPill.textContent = "In-Memory Mock (resets on refresh)";
+    els.statusPill.textContent = status.mode === "supabase" ? "Live Supabase" : "Supabase Unreachable";
+  }
+
+  // The offline banner follows the connection: shown while unreachable, removed once back.
+  let offlineBannerShown = false;
+  function syncOfflineBanner() {
+    const status = window.AppDB.getStatus();
+    if (status.mode === "offline") {
+      showAlert("error", status.message);
+      offlineBannerShown = true;
+    } else if (offlineBannerShown) {
+      hideAlert();
+      offlineBannerShown = false;
     }
   }
 
@@ -179,9 +186,7 @@
     const modeLabel =
       snap.mode === "supabase"
         ? "Live PostgreSQL via Supabase"
-        : snap.mode === "offline"
-        ? "Supabase unreachable (check if Free plan project is paused)"
-        : "Browser memory (starter mock arrays)";
+        : "Supabase unreachable (check if Free plan project is paused)";
     els.inspectorMeta.textContent = `${modeLabel} · Last refreshed ${snap.syncedAt}`;
 
     const log = snap.lastLog || {};
@@ -232,13 +237,14 @@
   }
 
   async function refreshAll() {
-    updateStatusPill();
     const res = await window.AppDB.getAll();
-    if (!res.ok) {
-      showAlert("error", formatError(res.error));
-    } else {
+    updateStatusPill();
+    if (res.ok) {
       state = res.data;
+    } else if (window.AppDB.getStatus().mode !== "offline") {
+      showAlert("error", formatError(res.error));
     }
+    syncOfflineBanner();
     renderClubSelectors();
     renderClubs();
     renderEvents();
@@ -257,7 +263,7 @@
       showAlert("error", `Could not add club: ${formatError(res.error)}`);
     } else {
       els.clubForm.reset();
-      showAlert("success", `Added club "${res.data.name || "(unnamed)"}".`);
+      showAlert("success", `Added club "${res.data.name}".`);
     }
     await refreshAll();
   });
@@ -276,7 +282,7 @@
       showAlert("error", `Could not add event: ${formatError(res.error)}`);
     } else {
       els.eventForm.reset();
-      showAlert("success", `Added event "${res.data.title || "(untitled)"}".`);
+      showAlert("success", `Added event "${res.data.title}".`);
     }
     await refreshAll();
   });
@@ -378,12 +384,7 @@
   els.dismissAlertBtn.addEventListener("click", hideAlert);
 
   (async function boot() {
-    const initRes = await window.AppDB.init();
-    if (initRes.mode === "offline") {
-      showAlert("error", initRes.message);
-    } else if (initRes.mode === "mock") {
-      showAlert("info", initRes.message);
-    }
+    await window.AppDB.init();
     await refreshAll();
   })();
 })();

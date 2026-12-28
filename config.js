@@ -1,8 +1,8 @@
-// Paste your Supabase Project URL and Publishable (anon) Key below.
-// Find them in Supabase Dashboard -> Project Settings -> API (or Data API).
-// Use the PUBLIC publishable/anon key only. NEVER paste a service_role or secret key here.
+// Supabase Project URL and Publishable (anon) Key.
+// This key is PUBLIC by design and is protected by Row Level Security.
+// NEVER paste a service_role or secret key here.
 
 window.APP_CONFIG = {
-  SUPABASE_URL: "",
-  SUPABASE_ANON_KEY: ""
+  SUPABASE_URL: "https://efeaephbwhxedzgiqlue.supabase.co",
+  SUPABASE_ANON_KEY: "sb_publishable_KSlin2k2ijav19DsXOVoAQ_Pjh2Igb9"
 };

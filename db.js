@@ -1,71 +1,114 @@
 /*
- * db.js — Data Layer for Campus Club Events
+ * db.js — Data Layer for Campus Club Events (Supabase)
  *
- * RIGHT NOW: This file stores clubs, events, and RSVPs in plain JavaScript arrays.
- * Reloading the page wipes every change.
- *
- * YOUR GOAL (with your AI coding tool):
- * Replace the in-memory functions below with real Supabase queries using:
- *   const client = window.supabase.createClient(
- *     window.APP_CONFIG.SUPABASE_URL,
- *     window.APP_CONFIG.SUPABASE_ANON_KEY
- *   );
- *
- * IMPORTANT CONTRACT:
- * Keep the window.AppDB method names and return shapes the same so app.js and the
- * DB Inspector work without rewriting the whole UI:
- *   - Every mutation returns { ok: true, data, summary } or { ok: false, error: { code, message, details } }
- *   - Do NOT add fake client-side duplicate/delete checks here; let PostgreSQL constraints enforce them
- *     and return the real Supabase error object so you can see it in the app and DB Inspector.
- *   - If Supabase is configured in config.js but unreachable (for example, paused after 7 days on the
- *     Free plan), set mode to "offline" so the app can display a helpful banner.
+ * Every call returns { ok: true, data } or { ok: false, error: { code, message, details } }.
+ * There are deliberately no duplicate, delete or capacity checks here: PostgreSQL
+ * enforces those rules and its real error code and message are passed to the UI.
  */
 
 (function () {
-  const INITIAL_CLUBS = [
-    { id: 1, name: "Outdoor Adventure Club", category: "Recreation", contact_email: "outdoors@campus.edu" },
-    { id: 2, name: "Campus Film Society", category: "Arts", contact_email: "film@campus.edu" },
-    { id: 3, name: "Robotics Builders", category: "Engineering", contact_email: "robotics@campus.edu" }
-  ];
+  const TIMEOUT_MS = 10000;
 
-  const INITIAL_EVENTS = [
-    { id: 101, club_id: 1, title: "Sunset Ridge Hike", event_date: "2026-12-05", location: "North Trailhead", capacity: 25 },
-    { id: 102, club_id: 2, title: "Sci-Fi Short Film Night", event_date: "2026-12-08", location: "Student Union Room 204", capacity: 60 },
-    { id: 103, club_id: 3, title: "Line-Follower Bot Workshop", event_date: "2026-12-12", location: "Maker Lab B", capacity: 20 }
-  ];
+  const ONLINE_MESSAGE = "Connected to Supabase. Changes are stored in PostgreSQL.";
+  const OFFLINE_MESSAGE =
+    "Offline: Supabase can't be reached. Free projects pause when idle, so check the project in the Supabase dashboard, then press Refresh Tables or reload.";
+  const NOT_CONFIGURED_MESSAGE =
+    "Offline: the Supabase library did not load, or config.js has no URL and key.";
 
-  const INITIAL_RSVPS = [
-    { id: 1001, event_id: 101, student_name: "Maya Patel", student_email: "maya@campus.edu", created_at: "2026-11-20T14:10:00Z" },
-    { id: 1002, event_id: 101, student_name: "Jordan Kim", student_email: "jordan@campus.edu", created_at: "2026-11-20T16:35:00Z" },
-    { id: 1003, event_id: 102, student_name: "Elena Morales", student_email: "elena@campus.edu", created_at: "2026-11-21T09:15:00Z" }
-  ];
-
-  let clubs = INITIAL_CLUBS.map((r) => ({ ...r }));
-  let events = INITIAL_EVENTS.map((r) => ({ ...r }));
-  let rsvps = INITIAL_RSVPS.map((r) => ({ ...r }));
-  let nextClubId = 4;
-  let nextEventId = 104;
-  let nextRsvpId = 1004;
-
-  let mode = "mock"; // "mock" | "supabase" | "offline"
-  let statusMessage = "In-memory starter data — refreshing the page resets all changes.";
-  let lastLog = { ok: true, action: "INIT", message: "Loaded starter seed arrays in browser memory." };
+  let client = null;
+  let mode = "offline"; // "supabase" | "offline"
+  let statusMessage = NOT_CONFIGURED_MESSAGE;
+  let lastLog = { ok: true, action: "INIT", message: "Starting up." };
 
   function recordLog(ok, action, message) {
     lastLog = { ok, action, message, at: new Date().toLocaleTimeString() };
   }
 
+  function createClient() {
+    const cfg = window.APP_CONFIG || {};
+    if (!window.supabase || !cfg.SUPABASE_URL || !cfg.SUPABASE_ANON_KEY) return null;
+    return window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_ANON_KEY, {
+      global: {
+        // Without a timeout a paused or unreachable project can leave the page waiting.
+        fetch: (input, init) => fetch(input, { ...init, signal: AbortSignal.timeout(TIMEOUT_MS) })
+      }
+    });
+  }
+
+  // Runs one Supabase request, tracks whether the server was reachable and normalises errors.
+  async function send(request) {
+    if (!client) {
+      return { ok: false, error: { code: "OFFLINE", message: NOT_CONFIGURED_MESSAGE, details: null } };
+    }
+
+    const { data, error, status } = await request(client);
+
+    // status 0 = no answer at all; 502 and above (including 540, "project paused") = gateway.
+    const unreachable = status === 0 || status >= 502;
+    mode = unreachable ? "offline" : "supabase";
+    statusMessage = unreachable ? OFFLINE_MESSAGE : ONLINE_MESSAGE;
+
+    if (error || unreachable) {
+      return {
+        ok: false,
+        error: {
+          code: (error && error.code) || (unreachable ? "OFFLINE" : `HTTP_${status}`),
+          message: (error && error.message) || `Request failed with HTTP ${status}.`,
+          details: (error && error.details) || null
+        }
+      };
+    }
+    return { ok: true, data };
+  }
+
+  function describe(error) {
+    return `[${error.code}] ${error.message}${error.details ? ` (${error.details})` : ""}`;
+  }
+
+  // Logs the outcome of a change so the DB Inspector can show it.
+  function logged(action, result, success) {
+    if (result.ok) recordLog(true, action, success(result.data));
+    else recordLog(false, action, describe(result.error));
+    return result;
+  }
+
+  // A delete or update that matched no rows is an error, not a silent success.
+  function oneRow(result, what) {
+    if (!result.ok) return result;
+    if (!result.data.length) {
+      return {
+        ok: false,
+        error: { code: "NO_ROWS", message: `0 rows affected: ${what} was not found (it may already be gone).`, details: null }
+      };
+    }
+    return { ok: true, data: result.data[0] };
+  }
+
+  // Empty form fields become null, so the database's NOT NULL rule rejects them.
+  function text(value) {
+    const trimmed = String(value ?? "").trim();
+    return trimmed === "" ? null : trimmed;
+  }
+
+  function num(value) {
+    const t = text(value);
+    return t === null ? null : Number(t);
+  }
+
+  async function fetchTables() {
+    const [clubs, events, rsvps] = await Promise.all(
+      ["clubs", "events", "rsvps"].map((table) => send((db) => db.from(table).select("*").order("id")))
+    );
+    const failed = [clubs, events, rsvps].find((r) => !r.ok);
+    if (failed) return failed;
+    return { ok: true, data: { clubs: clubs.data, events: events.data, rsvps: rsvps.data } };
+  }
+
   window.AppDB = {
     async init() {
-      const cfg = window.APP_CONFIG || {};
-      if (cfg.SUPABASE_URL && cfg.SUPABASE_ANON_KEY) {
-        mode = "mock";
-        statusMessage = "Supabase credentials are set in config.js, but db.js is still using in-memory mock arrays. Replace db.js with Supabase queries.";
-      } else {
-        mode = "mock";
-        statusMessage = "In-memory starter data — refreshing the page resets all changes.";
-      }
-      recordLog(true, "INIT", statusMessage);
+      client = createClient();
+      const probe = await send((db) => db.from("clubs").select("id").limit(1));
+      recordLog(probe.ok, "INIT", probe.ok ? statusMessage : describe(probe.error));
       return { mode, message: statusMessage };
     },
 
@@ -73,102 +116,65 @@
       return { mode, message: statusMessage, lastLog };
     },
 
-    async getAll() {
-      return {
-        ok: true,
-        data: {
-          clubs: clubs.map((r) => ({ ...r })),
-          events: events.map((r) => ({ ...r })),
-          rsvps: rsvps.map((r) => ({ ...r }))
-        }
-      };
-    },
+    getAll: fetchTables,
 
     async createClub({ name, category, contact_email }) {
-      const row = {
-        id: nextClubId++,
-        name: (name || "").trim(),
-        category: (category || "").trim(),
-        contact_email: (contact_email || "").trim()
-      };
-      clubs.push(row);
-      recordLog(true, "INSERT clubs", `Added club #${row.id} (${row.name || "unnamed"}) in memory.`);
-      return { ok: true, data: row };
+      const row = { name: text(name), category: text(category), contact_email: text(contact_email) };
+      const res = await send((db) => db.from("clubs").insert(row).select().single());
+      return logged("INSERT clubs", res, (c) => `Added club #${c.id} (${c.name}).`);
     },
 
     async renameClub(id, newName) {
-      const club = clubs.find((c) => String(c.id) === String(id));
-      if (!club) {
-        const error = { code: "MOCK_404", message: `Club #${id} not found.` };
-        recordLog(false, "UPDATE clubs", error.message);
-        return { ok: false, error };
-      }
-      club.name = (newName || "").trim();
-      recordLog(true, "UPDATE clubs", `Renamed club #${club.id} to "${club.name}" in memory.`);
-      return { ok: true, data: { ...club } };
+      const res = await send((db) => db.from("clubs").update({ name: text(newName) }).eq("id", Number(id)).select());
+      return logged("UPDATE clubs", oneRow(res, `club #${id}`), (c) => `Renamed club #${c.id} to "${c.name}".`);
     },
 
     async deleteClub(id) {
-      clubs = clubs.filter((c) => String(c.id) !== String(id));
-      recordLog(true, "DELETE clubs", `Deleted club #${id} in memory (notice what happened to its events!).`);
-      return { ok: true };
+      const res = await send((db) => db.from("clubs").delete().eq("id", Number(id)).select());
+      return logged("DELETE clubs", oneRow(res, `club #${id}`), (c) => `Deleted club #${c.id}.`);
     },
 
     async createEvent({ club_id, title, event_date, location, capacity }) {
       const row = {
-        id: nextEventId++,
-        club_id: club_id === "" || club_id === null || club_id === undefined ? null : Number(club_id),
-        title: (title || "").trim(),
-        event_date: (event_date || "").trim(),
-        location: (location || "").trim(),
-        capacity: capacity === "" || capacity === null || capacity === undefined ? null : Number(capacity)
+        club_id: num(club_id),
+        title: text(title),
+        event_date: text(event_date),
+        location: text(location),
+        capacity: num(capacity)
       };
-      events.push(row);
-      recordLog(true, "INSERT events", `Added event #${row.id} (${row.title || "untitled"}) in memory.`);
-      return { ok: true, data: row };
+      const res = await send((db) => db.from("events").insert(row).select().single());
+      return logged("INSERT events", res, (e) => `Added event #${e.id} (${e.title}).`);
     },
 
     async deleteEvent(id) {
-      events = events.filter((e) => String(e.id) !== String(id));
-      recordLog(true, "DELETE events", `Deleted event #${id} in memory (notice what happened to its RSVPs!).`);
-      return { ok: true };
+      const res = await send((db) => db.from("events").delete().eq("id", Number(id)).select());
+      return logged("DELETE events", oneRow(res, `event #${id}`), (e) => `Deleted event #${e.id} and its RSVPs.`);
     },
 
     async createRsvp({ event_id, student_name, student_email }) {
-      const row = {
-        id: nextRsvpId++,
-        event_id: event_id === "" || event_id === null || event_id === undefined ? null : Number(event_id),
-        student_name: (student_name || "").trim(),
-        student_email: (student_email || "").trim(),
-        created_at: new Date().toISOString()
-      };
-      rsvps.push(row);
-      recordLog(true, "INSERT rsvps", `Added RSVP #${row.id} for event #${row.event_id} in memory.`);
-      return { ok: true, data: row };
+      const row = { event_id: num(event_id), student_name: text(student_name), student_email: text(student_email) };
+      const res = await send((db) => db.from("rsvps").insert(row).select().single());
+      return logged("INSERT rsvps", res, (r) => `Added RSVP #${r.id} for event #${r.event_id}.`);
     },
 
     async deleteRsvp(id) {
-      rsvps = rsvps.filter((r) => String(r.id) !== String(id));
-      recordLog(true, "DELETE rsvps", `Deleted RSVP #${id} in memory.`);
-      return { ok: true };
+      const res = await send((db) => db.from("rsvps").delete().eq("id", Number(id)).select());
+      return logged("DELETE rsvps", oneRow(res, `RSVP #${id}`), (r) => `Deleted RSVP #${r.id}.`);
     },
 
     async getInspectorSnapshot() {
+      const res = await fetchTables();
+      const data = res.ok ? res.data : { clubs: [], events: [], rsvps: [] };
       return {
         mode,
         statusMessage,
-        lastLog,
+        lastLog: res.ok ? lastLog : { ok: false, action: "SELECT", message: describe(res.error) },
         syncedAt: new Date().toLocaleTimeString(),
         tables: [
           {
             name: "clubs",
-            columns: [
-              { key: "id", badge: "PK" },
-              { key: "name" },
-              { key: "category" },
-              { key: "contact_email" }
-            ],
-            rows: clubs.map((r) => ({ ...r }))
+            columns: [{ key: "id", badge: "PK" }, { key: "name" }, { key: "category" }, { key: "contact_email" }],
+            rows: data.clubs
           },
           {
             name: "events",
@@ -180,7 +186,7 @@
               { key: "location" },
               { key: "capacity" }
             ],
-            rows: events.map((r) => ({ ...r }))
+            rows: data.events
           },
           {
             name: "rsvps",
@@ -191,7 +197,7 @@
               { key: "student_email" },
               { key: "created_at" }
             ],
-            rows: rsvps.map((r) => ({ ...r }))
+            rows: data.rsvps
           }
         ]
       };
