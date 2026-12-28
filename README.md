@@ -16,9 +16,8 @@ To run it locally, serve this folder with any static file server, or open `index
 | `events` | `id` (starts at 101) | `club_id` → `clubs.id` | `title`, `event_date`, `location`, `capacity` |
 | `rsvps` | `id` (starts at 1001) | `event_id` → `events.id` | `student_name`, `student_email`, `created_at` |
 
-One club has many events; one event has many RSVPs. `schema.sql` records the tables and indexes. It only
-describes the capacity trigger and Row Level Security policies in comments, so running it alone would not
-recreate those two.
+One club has many events; one event has many RSVPs. `schema.sql` is the full setup script, including demo data. Run it once on an empty Supabase project.
+It was tested on a local PostgreSQL with stand-in Supabase roles.
 
 ## Rules and why I chose them
 
