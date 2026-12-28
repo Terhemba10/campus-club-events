@@ -385,6 +385,8 @@
 
   (async function boot() {
     await window.AppDB.init();
+    updateStatusPill();
+    syncOfflineBanner();
     await refreshAll();
   })();
 })();
